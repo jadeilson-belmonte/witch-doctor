@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from typing import Protocol
 
 import pytest
 
@@ -24,6 +25,75 @@ class ServiceWithArgs(IService):
 
     def execute(self) -> str:
         return f"{self.a}-{self.b}-{self.c}"
+
+
+class IProtocolService(Protocol):
+    def execute(self) -> str: ...
+
+
+class ProtocolServiceImpl:
+    def execute(self) -> str:
+        return "executed"
+
+
+class ProtocolServiceNominalImpl(IProtocolService):
+    def execute(self) -> str:
+        return "executed"
+
+
+class ProtocolServiceWithArgs:
+    def __init__(self, a: int, b: str, c: float):
+        self.a = a
+        self.b = b
+        self.c = c
+
+    def execute(self) -> str:
+        return f"{self.a}-{self.b}-{self.c}"
+
+
+class ILargeProtocol(Protocol):
+    def m0(self) -> int: ...
+    def m1(self) -> int: ...
+    def m2(self) -> int: ...
+    def m3(self) -> int: ...
+    def m4(self) -> int: ...
+    def m5(self) -> int: ...
+    def m6(self) -> int: ...
+    def m7(self) -> int: ...
+    def m8(self) -> int: ...
+    def m9(self) -> int: ...
+
+
+class LargeProtocolImpl:
+    def m0(self) -> int:
+        return 0
+
+    def m1(self) -> int:
+        return 1
+
+    def m2(self) -> int:
+        return 2
+
+    def m3(self) -> int:
+        return 3
+
+    def m4(self) -> int:
+        return 4
+
+    def m5(self) -> int:
+        return 5
+
+    def m6(self) -> int:
+        return 6
+
+    def m7(self) -> int:
+        return 7
+
+    def m8(self) -> int:
+        return 8
+
+    def m9(self) -> int:
+        return 9
 
 
 class TestRegistrationBenchmarks:
@@ -163,3 +233,81 @@ class TestContainerBenchmarks:
             return WitchDoctor.resolve(IService)
 
         benchmark(workflow)
+
+
+class TestProtocolBenchmarks:
+    def test_register_structural_factory(self, benchmark):
+        def register():
+            WitchDoctor._reset()
+            WitchDoctor.register(
+                IProtocolService, ProtocolServiceImpl, InjectionType.FACTORY
+            )
+
+        benchmark(register)
+
+    def test_register_structural_singleton(self, benchmark):
+        def register():
+            WitchDoctor._reset()
+            WitchDoctor.register(
+                IProtocolService, ProtocolServiceImpl, InjectionType.SINGLETON
+            )
+
+        benchmark(register)
+
+    def test_register_nominal_implementation(self, benchmark):
+        def register():
+            WitchDoctor._reset()
+            WitchDoctor.register(
+                IProtocolService, ProtocolServiceNominalImpl, InjectionType.FACTORY
+            )
+
+        benchmark(register)
+
+    def test_register_structural_with_args(self, benchmark):
+        def register():
+            WitchDoctor._reset()
+            WitchDoctor.register(
+                IProtocolService,
+                ProtocolServiceWithArgs,
+                InjectionType.FACTORY,
+                args=[1, "test", 3.14],
+            )
+
+        benchmark(register)
+
+    def test_register_structural_large_protocol(self, benchmark):
+        def register():
+            WitchDoctor._reset()
+            WitchDoctor.register(
+                ILargeProtocol, LargeProtocolImpl, InjectionType.FACTORY
+            )
+
+        benchmark(register)
+
+    def test_resolve_factory(self, benchmark):
+        WitchDoctor.register(
+            IProtocolService, ProtocolServiceImpl, InjectionType.FACTORY
+        )
+        WitchDoctor.load_container()
+
+        benchmark(lambda: WitchDoctor.resolve(IProtocolService))
+
+    def test_resolve_singleton(self, benchmark):
+        WitchDoctor.register(
+            IProtocolService, ProtocolServiceImpl, InjectionType.SINGLETON
+        )
+        WitchDoctor.load_container()
+
+        benchmark(lambda: WitchDoctor.resolve(IProtocolService))
+
+    def test_injection_single_dependency(self, benchmark):
+        WitchDoctor.register(
+            IProtocolService, ProtocolServiceImpl, InjectionType.FACTORY
+        )
+        WitchDoctor.load_container()
+
+        @WitchDoctor.injection
+        def func(service: IProtocolService):
+            return service.execute()
+
+        benchmark(func)

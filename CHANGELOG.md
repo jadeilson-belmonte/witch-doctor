@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `typing.Protocol` support as interface in `register`/`container` (structural check, no `@runtime_checkable` needed)
+- Injection of string annotations: `from __future__ import annotations`, quoted annotations, forward references and interfaces imported (relatively or not) only under `TYPE_CHECKING`, including Python 3.14 lazy annotations
+- Name based fallback lookup in `injection` and `resolve`: `resolve("IRepo")`, `resolve("interfaces.IRepo")`, and interfaces loaded twice through different import paths (e.g. `app.x` and `src.app.x`)
+- `TypeError` when a name matches more than one registered interface
+
+### Fixed
+
+- `injection` no longer injects a dependency already passed positionally (which raised `got multiple values for argument`), including in methods
+- `*args`/`**kwargs` params are never injected
+
+### Changed
+
+- Error message for invalid interface is now `Interface must inherit from ABC or be a Protocol`
+
 ## [1.3.0] - 2026-02-26
 
 ### Added
