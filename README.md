@@ -9,7 +9,8 @@ By: CenturyBoys
 
 **Witch Doctor** provides a structured method to register interfaces, implementations, injection types, constructor arguments, and container scopes.
 
-* It validates the inheritance relationship between the interface and implementation. If there’s a mismatch, a `TypeError` is raised.
+* The interface can be an `ABC` subclass or a `typing.Protocol`.
+* For ABCs it validates the inheritance relationship between the interface and implementation. For Protocols the implementation can inherit from it or satisfy it structurally (all protocol methods present); `@runtime_checkable` is not required. If there’s a mismatch, a `TypeError` is raised.
 * The injection type is also validated and must be either `"singleton"` or `"factory"`.
 
   * `"singleton"` returns the same instance on every injection.
@@ -24,7 +25,7 @@ class WitchDoctor:
     @classmethod
     def register(
         cls,
-        interface: Type[ABC],
+        interface: Type[Any],
         class_ref: Any,
         injection_type: InjectionType,
         args: List[any] = None,
@@ -33,7 +34,7 @@ class WitchDoctor:
         """
         WitchDoctor.register will check inherit of the interface and class_ref.
         Will raise a TypeError on validation error\n
-        :param interface: Interface that inherits from ABC
+        :param interface: Interface that inherits from ABC or is a typing.Protocol
         :param class_ref: A implementation of the interface
         :param injection_type: The injection type that must be used for this register. Allowed Factory or Singleton
         :param args: List of args tha will be used to instantiate the class object
@@ -83,6 +84,31 @@ class WitchDoctor:
         """
         pass
 ```
+
+### Relative imports and string annotations
+
+Annotations that are strings are resolved too: modules with `from __future__ import annotations`, quoted annotations, forward references and interfaces imported only for the type checker (common with relative imports to avoid circular imports).
+
+```python
+# app/services.py
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from witch_doctor import WitchDoctor
+
+if TYPE_CHECKING:
+    from .interfaces import IRepo
+
+
+@WitchDoctor.injection
+def handler(repo: IRepo):  # annotation is the string "IRepo"
+    return repo.get()
+```
+
+The annotation is evaluated on the first call using the module globals. When it can not be evaluated (e.g. `TYPE_CHECKING` imports) it is matched by name against the registered interfaces: `"IRepo"`, `"interfaces.IRepo"` and `"app.interfaces.IRepo"` all match `app.interfaces.IRepo`. If a name matches more than one registered interface a `TypeError` is raised; use a more qualified name (`interfaces.IRepo`) to disambiguate.
+
+The same fallback covers an interface module loaded twice through different import paths (e.g. `app.interfaces` and `src.app.interfaces`), and `resolve` also accepts the interface name: `WitchDoctor.resolve("IRepo")`.
 
 ## Usage example
 

@@ -45,7 +45,7 @@ class Stub4FromABCClass(IStubFromABCClass):
 def test_register_invalid_interface():
     with pytest.raises(TypeError) as error:
         WitchDoctor.register(IStubClass, Stub1FromABCClass, InjectionType.SINGLETON)
-    assert error.value.args == ("Interface does not inherit from ABC",)
+    assert error.value.args == ("Interface must inherit from ABC or be a Protocol",)
 
 
 def test_register_invalid_class_reference():
