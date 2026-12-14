@@ -476,6 +476,30 @@ class WitchDoctor:
         raise TypeError(f"Interface was not registered on {container_name} container")
 
     @classmethod
+    def preload(cls, container_name: str = CURRENT):
+        """
+        Imports and validates every lazy registration of a container, without
+        instantiating anything: no constructor, no factory function and no singleton
+        runs. After it, resolutions no longer pay the import.
+
+        Useful to move the imports back to startup when it is cheap there (e.g.
+        before an AWS Lambda SnapStart snapshot) and, in tests, to check that every
+        lazy registration imports and implements its interface. Raises the same
+        errors as the first resolution would: an `ImportError` pointing to the
+        import statement, or a `TypeError` for an implementation that does not
+        implement its interface. Calling it again does nothing new.
+
+        :param container_name: (Optional) The name of the container scope to use.
+                               Defaults to the current active container.
+        :return: The WitchDoctor class itself, to allow chaining.
+        """
+        if container_name not in cls._injection_map:
+            raise TypeError("Container not registered")
+        for class_metadata in cls._injection_map[container_name].values():
+            cls.__load_implementation(class_metadata)
+        return cls
+
+    @classmethod
     def __injectable_params(cls, function: Callable) -> tuple:
         """
         Keeps only the params whose annotation may be a registered interface,
@@ -515,16 +539,23 @@ class WitchDoctor:
             raise TypeError(f"Ambiguous interface {interface!r}, matches: {names}")
         return registry[matches[0]] if matches else None
 
-    @classmethod
-    def __resolve_instance(cls, class_metadata: dict, container_name: str) -> Any:
+    @staticmethod
+    def __load_implementation(class_metadata: dict) -> Any:
+        """
+        Returns the registered implementation. A lazy registration is imported and
+        validated the first time, then kept: the metadata is shared by every
+        container the registration was loaded into.
+        """
         class_ref = class_metadata["cls"]
         if class_ref is None:
-            # Lazy registration: import and validate on the first resolution,
-            # then keep the result. The metadata is shared by every container
-            # the registration was loaded into.
             class_ref = class_metadata["lazy"].load()
             _validate_implementation(class_ref, class_metadata["interface"])
             class_metadata["cls"] = class_ref
+        return class_ref
+
+    @classmethod
+    def __resolve_instance(cls, class_metadata: dict, container_name: str) -> Any:
+        class_ref = cls.__load_implementation(class_metadata)
         args = class_metadata["args"]
         if class_metadata["injection_type"]:
             key = (container_name, class_ref)

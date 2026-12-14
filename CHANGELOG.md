@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TypeError` when a name matches more than one registered interface
 - Factory functions as implementation: validated through the return annotation, called with `args`, may use `@WitchDoctor.injection`
 - Lazy registration with `lambda: Name`: the `from ... import Name` statement of the same module (usually under `TYPE_CHECKING`) is imported and validated on the first resolution, and import errors point to the statement
+- `WitchDoctor.preload()`: imports and validates every lazy registration of a container without instantiating anything (e.g. before an AWS Lambda SnapStart snapshot, or in a test that checks every registration)
 
 ### Fixed
 

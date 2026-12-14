@@ -76,7 +76,30 @@ container(DownloadCcbHandlerInterface, lambda: DownloadCcbHandler, InjectionType
 * On the first `resolve` or injection the statement is imported, the class is validated against the interface and cached. Every container the registration was loaded into shares that cache.
 * A wrong path raises an `ImportError` pointing to the statement, e.g. ``container.py:7: `from .handlr import DownloadCcbHandler` failed: No module named ...``. A name without a matching `from ... import` raises a `TypeError` at registration.
 * If `Name` is imported at runtime, `lambda: Name` is a regular (eager) registration. Any other lambda, such as `lambda: Name()`, is treated as a factory function, and a lambda cannot annotate its return type.
-* The module source must be available at runtime (`inspect.getsource`). Because errors move from registration to the first resolution, keep a test that resolves every registered interface.
+* The module source must be available at runtime (`inspect.getsource`). Because errors move from registration to the first resolution, keep a test that preloads the container (see below).
+
+#### Preload
+
+`WitchDoctor.preload(container_name=CURRENT)` imports and validates every lazy registration of a container, without instantiating anything: no constructor, no factory function and no singleton runs. Afterwards, resolutions no longer pay the import.
+
+```python
+import os
+
+WitchDoctor.load_container()
+
+# e.g. AWS Lambda SnapStart: import everything before the snapshot,
+# but create no object (clients, sessions) that would be frozen in it.
+if os.environ.get("AWS_LAMBDA_INITIALIZATION_TYPE") == "snap-start":
+    WitchDoctor.preload()
+```
+
+It raises the same errors as the first resolution would, so a test can check every lazy registration without building real objects:
+
+```python
+def test_every_lazy_registration_imports_and_implements_its_interface():
+    init_container()
+    WitchDoctor.preload()
+```
 
 ## Container
 
