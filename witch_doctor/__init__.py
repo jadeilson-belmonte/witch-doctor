@@ -2,13 +2,27 @@
 Witch Doctor a simple dependencies injection
 """
 
+import ast
+import dis
 import functools
+import importlib
 import inspect
 import sys
 import typing
 from abc import ABC
 from enum import IntEnum
-from typing import Any, Callable, List, Optional, Protocol, Type, TypeVar
+from typing import (
+    Any,
+    Callable,
+    List,
+    Optional,
+    Protocol,
+    Tuple,
+    Type,
+    TypeVar,
+    Union,
+    overload,
+)
 
 DEFAULT = "_default"
 CURRENT = "_current"
@@ -20,6 +34,8 @@ _POSITIONAL_KINDS = (
 _VARIADIC_KINDS = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
 # Position of keyword-only params: never reached by positional args.
 _KEYWORD_ONLY = sys.maxsize
+# Opcodes that carry no meaning when reading the body of a `lambda: Name`.
+_IGNORED_OPCODES = frozenset({"RESUME", "CACHE", "NOP", "EXTENDED_ARG"})
 
 
 class InjectionType(IntEnum):
@@ -136,6 +152,14 @@ def _same_interface(interface: Type[object], annotation: object) -> bool:
     )
 
 
+def _return_type(factory: Callable) -> object:
+    """Evaluated return annotation of `factory`, or `None` when it has none."""
+    annotation = _signature(factory).return_annotation
+    if annotation is inspect.Signature.empty:
+        return None
+    return _evaluate_annotation(annotation, factory)
+
+
 def _implements(class_ref: object, interface: Type[object]) -> bool:
     """
     Nominal check (inheritance) for ABCs and structural check for Protocols.
@@ -151,6 +175,164 @@ def _implements(class_ref: object, interface: Type[object]) -> bool:
     if _is_protocol(interface):
         return all(hasattr(class_ref, name) for name in _protocol_methods(interface))
     return issubclass(class_ref, interface)
+
+
+def _validate_implementation(class_ref: object, interface: Type[object]):
+    """
+    Raises a `TypeError` unless `class_ref` implements `interface`. A class is
+    checked directly; a factory function is checked through its return
+    annotation, which can be the interface itself or one of its implementations.
+    """
+    if inspect.isclass(class_ref):
+        implements = _implements(class_ref, interface)
+    elif callable(class_ref):
+        return_type = _return_type(class_ref)
+        if return_type is None:
+            name = getattr(class_ref, "__qualname__", repr(class_ref))
+            hint = ""
+            if getattr(class_ref, "__name__", None) == "<lambda>":
+                hint = " (a lambda only registers lazily as `lambda: Name`)"
+            raise TypeError(f"Factory {name} must annotate its return type{hint}")
+        if isinstance(return_type, str):
+            implements = _same_interface(interface, return_type)
+        else:
+            implements = _implements(return_type, interface)
+    else:
+        implements = False
+    if not implements:
+        raise TypeError(f"Class reference not implements {interface.__name__}")
+
+
+def _lazy_name(class_ref: object) -> Optional[str]:
+    """
+    The global name returned by `class_ref` when it is exactly `lambda: Name`,
+    or `None` for anything else (classes, factory functions and lambdas that do
+    more than read one name, e.g. `lambda: Name()`).
+    """
+    if not inspect.isfunction(class_ref) or class_ref.__name__ != "<lambda>":
+        return None
+    code = class_ref.__code__
+    if (
+        code.co_argcount
+        or code.co_kwonlyargcount
+        or code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)
+    ):
+        return None
+    instructions = [
+        instruction
+        for instruction in dis.get_instructions(class_ref)
+        if instruction.opname not in _IGNORED_OPCODES
+    ]
+    if (
+        len(instructions) == 2  # noqa: PLR2004
+        and instructions[0].opname == "LOAD_GLOBAL"
+        and instructions[1].opname == "RETURN_VALUE"
+    ):
+        return instructions[0].argval
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def _from_imports(source: str) -> dict:
+    """
+    `from ... import` statements of a module source, by the name they bind:
+    `{name: {(module, level, attribute): lineno}}`. Cached so a module with many
+    lazy registrations is parsed once.
+    """
+    imports: dict = {}
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        for alias in node.names:
+            statements = imports.setdefault(alias.asname or alias.name, {})
+            statements.setdefault((node.module, node.level, alias.name), node.lineno)
+    return imports
+
+
+class _LazyImport:
+    """
+    Where a lazily registered implementation comes from: the
+    `from <module> import <attribute>` statement that binds the name read by the
+    `lambda: Name` loader. The import only runs on `load`.
+    """
+
+    __slots__ = ("attribute", "filename", "level", "lineno", "module", "package")
+
+    def __init__(  # pylint: disable=R0913
+        self,
+        module: Optional[str],
+        level: int,
+        attribute: str,
+        package: Optional[str],
+        filename: str,
+        lineno: int,
+    ):
+        self.module = module
+        self.level = level
+        self.attribute = attribute
+        self.package = package
+        self.filename = filename
+        self.lineno = lineno
+
+    @classmethod
+    def from_loader(cls, loader: Callable, name: str) -> "_LazyImport":
+        """
+        Finds, in the source of the module where `loader` was defined, the
+        `from ... import` statement that binds `name`. Usually it sits under
+        `if TYPE_CHECKING:`, so IDEs and type checkers still follow the path
+        while nothing is imported at runtime. Raises a `TypeError` when the
+        statement cannot be found.
+        """
+        module_name = str(loader.__globals__.get("__name__"))
+        module = sys.modules.get(module_name)
+        try:
+            if module is None:
+                raise TypeError(f"module {module_name!r} is not loaded")
+            source = inspect.getsource(module)
+        except (OSError, TypeError) as error:
+            raise TypeError(
+                f"Cannot read the source of {module_name!r} to find where "
+                f"{name!r} is imported for the lazy registration"
+            ) from error
+        filename = inspect.getsourcefile(module) or module_name
+        found: dict[Tuple[Optional[str], int, str], int] = _from_imports(source).get(
+            name, {}
+        )
+        if not found:
+            raise TypeError(
+                f"{filename}: lazy registration of {name!r} needs a "
+                f"`from ... import {name}` statement in the same module"
+            )
+        if len(found) > 1:
+            lines = ", ".join(str(lineno) for lineno in found.values())
+            raise TypeError(
+                f"{filename}: {name!r} is imported from more than one place "
+                f"(lines {lines})"
+            )
+        (import_from, level, attribute), lineno = next(iter(found.items()))
+        return cls(
+            module=import_from,
+            level=level,
+            attribute=attribute,
+            package=loader.__globals__.get("__package__"),
+            filename=filename,
+            lineno=lineno,
+        )
+
+    def statement(self) -> str:
+        return f"from {'.' * self.level}{self.module or ''} import {self.attribute}"
+
+    def load(self) -> object:
+        """Runs the import and returns the imported object."""
+        try:
+            module = importlib.import_module(
+                f"{'.' * self.level}{self.module or ''}", self.package
+            )
+            return getattr(module, self.attribute)
+        except (ImportError, AttributeError) as error:
+            raise ImportError(
+                f"{self.filename}:{self.lineno}: `{self.statement()}` failed: {error}"
+            ) from error
 
 
 class WitchDoctor:
@@ -186,7 +368,7 @@ class WitchDoctor:
 
         def drugstore(
             interface: Type[object],
-            class_ref: Type[object],
+            class_ref: Union[Type[object], Callable[..., object]],
             injection_type: InjectionType,
             args: List[Any] = None,
         ):
@@ -257,19 +439,24 @@ class WitchDoctor:
                 if position < len(args) or param in kwargs:
                     continue
                 if class_metadata := cls.__lookup(CURRENT, param_type):
-                    instance = cls.__resolve_instance(
-                        class_ref=class_metadata["cls"],
-                        args=class_metadata["args"],
-                        injection_type=class_metadata["injection_type"],
-                        container_name=CURRENT,
-                    )
+                    instance = cls.__resolve_instance(class_metadata, CURRENT)
                     kwargs.update({param: instance})
             return function(*args, **kwargs)
 
         return medicine
 
+    @overload
     @classmethod
-    def resolve(cls, interface: T, container_name: str = CURRENT) -> Type[T]:
+    def resolve(
+        cls, interface: Callable[..., T], container_name: str = CURRENT
+    ) -> T: ...
+
+    @overload
+    @classmethod
+    def resolve(cls, interface: str, container_name: str = CURRENT) -> Any: ...
+
+    @classmethod
+    def resolve(cls, interface: Any, container_name: str = CURRENT) -> Any:
         """
         Returns an instance of the class registered for the given interface.
         Raises a TypeError if the interface is not registered.
@@ -285,12 +472,7 @@ class WitchDoctor:
         if container_name not in cls._injection_map:
             raise TypeError("Container not registered")
         if class_metadata := cls.__lookup(container_name, interface):
-            return cls.__resolve_instance(
-                class_ref=class_metadata["cls"],
-                args=class_metadata["args"],
-                injection_type=class_metadata["injection_type"],
-                container_name=container_name,
-            )
+            return cls.__resolve_instance(class_metadata, container_name)
         raise TypeError(f"Interface was not registered on {container_name} container")
 
     @classmethod
@@ -334,14 +516,17 @@ class WitchDoctor:
         return registry[matches[0]] if matches else None
 
     @classmethod
-    def __resolve_instance(
-        cls,
-        class_ref: T,
-        args: list,
-        injection_type: InjectionType,
-        container_name: str,
-    ) -> Type[T]:
-        if injection_type:
+    def __resolve_instance(cls, class_metadata: dict, container_name: str) -> Any:
+        class_ref = class_metadata["cls"]
+        if class_ref is None:
+            # Lazy registration: import and validate on the first resolution,
+            # then keep the result. The metadata is shared by every container
+            # the registration was loaded into.
+            class_ref = class_metadata["lazy"].load()
+            _validate_implementation(class_ref, class_metadata["interface"])
+            class_metadata["cls"] = class_ref
+        args = class_metadata["args"]
+        if class_metadata["injection_type"]:
             key = (container_name, class_ref)
             if cls._singletons.get(key) is None:
                 cls._singletons[key] = class_ref(*args)
@@ -352,7 +537,7 @@ class WitchDoctor:
     def register(  # pylint: disable=R0913
         cls,
         interface: Type[object],
-        class_ref: Type[object],
+        class_ref: Union[Type[object], Callable[..., object]],
         injection_type: InjectionType,
         args: List[Any] = None,
         container: str = DEFAULT,
@@ -367,8 +552,18 @@ class WitchDoctor:
         It also checks that the `injection_type` is valid (either Factory or Singleton).
         If validation fails, a `TypeError` is raised.
 
+        `class_ref` can be:
+
+        - a class that implements the interface;
+        - a factory function, validated through its return annotation (the interface or
+          an implementation). It is called with `args` and may use `@WitchDoctor.injection`;
+        - `lambda: Name`, a lazy registration. `Name` comes from a `from ... import Name`
+          statement in the same module, usually under `if TYPE_CHECKING:`. The import and
+          the validation run on the first resolution, not here. If `Name` is already
+          imported at runtime, the registration is a regular one.
+
         :param interface: An abstract base class (inherits from `ABC`) or a `typing.Protocol` class.
-        :param class_ref: The concrete class that implements the given interface.
+        :param class_ref: The implementation: a class, a factory function or `lambda: Name`.
         :param injection_type: The injection behavior to use. Must be one of `InjectionType.FACTORY` or `InjectionType.SINGLETON`.
         :param args: Optional list of arguments to pass to the class constructor during instantiation.
         :param container: The name of the container scope where the implementation will be registered. Defaults to the global container.
@@ -376,8 +571,16 @@ class WitchDoctor:
         """
         if not _is_interface(interface):
             raise TypeError("Interface must inherit from ABC or be a Protocol")
-        if not _implements(class_ref, interface):
-            raise TypeError(f"Class reference not implements {interface.__name__}")
+        lazy = None
+        if (name := _lazy_name(class_ref)) is not None:
+            loader_globals = getattr(class_ref, "__globals__", {})
+            if name in loader_globals:
+                # Already imported at runtime: nothing left to defer.
+                class_ref = loader_globals[name]
+            else:
+                lazy = _LazyImport.from_loader(class_ref, name)
+        if lazy is None:
+            _validate_implementation(class_ref, interface)
         if not isinstance(injection_type, InjectionType):
             raise TypeError("Invalid injection_type, must be one of InjectionType")
         if args is None:
@@ -385,7 +588,9 @@ class WitchDoctor:
         cls._injection_map[container].update(
             {
                 interface: {
-                    "cls": class_ref,
+                    "cls": None if lazy else class_ref,
+                    "lazy": lazy,
+                    "interface": interface,
                     "args": args,
                     "injection_type": injection_type,
                 }

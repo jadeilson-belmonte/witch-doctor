@@ -16,6 +16,7 @@ By: CenturyBoys
   * `"singleton"` returns the same instance on every injection.
   * `"factory"` creates a new instance for each injection.
     An invalid type will raise a `TypeError`.
+* The implementation (`class_ref`) can be a class, a [factory function](#factory-function) or a [lazy registration](#lazy-registration) (`lambda: Name`).
 * If no arguments are provided, the constructor will be called without parameters.
 * The `container_name` allows you to isolate dependency registrations by scope, enabling multi-context injection.
 
@@ -26,7 +27,7 @@ class WitchDoctor:
     def register(
         cls,
         interface: Type[Any],
-        class_ref: Any,
+        class_ref: Union[Type[Any], Callable[..., Any]],
         injection_type: InjectionType,
         args: List[any] = None,
         container: str = DEFAULT,
@@ -35,13 +36,47 @@ class WitchDoctor:
         WitchDoctor.register will check inherit of the interface and class_ref.
         Will raise a TypeError on validation error\n
         :param interface: Interface that inherits from ABC or is a typing.Protocol
-        :param class_ref: A implementation of the interface
+        :param class_ref: A implementation of the interface: a class, a factory function or `lambda: Name`
         :param injection_type: The injection type that must be used for this register. Allowed Factory or Singleton
         :param args: List of args tha will be used to instantiate the class object
         :param container: Container name where the reference will be saved.
         """
         pass
 ```
+
+### Factory function
+
+Register a function when the object needs to be built in a specific way (a configured HTTP client, a provider URL, ...). The function's **return annotation** replaces the inheritance check: it must be the interface or one of its implementations, and a `TypeError` is raised when it is missing or does not match. The function is called with `args` and can use `@WitchDoctor.injection` to receive its own dependencies. `SINGLETON` calls it once.
+
+```python
+@WitchDoctor.injection
+def build_pod_gateway(base_url: str, cache: ICache) -> IDecisionGateway:
+    return PodDecisionGateway(HttpClient(base_url=base_url), cache)
+
+
+container(IDecisionGateway, build_pod_gateway, InjectionType.FACTORY, args=[SETTINGS.pod.url])
+```
+
+### Lazy registration
+
+Registering a class requires importing it, and importing it loads everything its module imports. On environments where startup time matters (e.g. AWS Lambda cold starts) the registration can defer the import to the first resolution:
+
+```python
+from typing import TYPE_CHECKING
+
+from .application.download_ccb.interface import DownloadCcbHandlerInterface
+
+if TYPE_CHECKING:
+    from .application.download_ccb.handler import DownloadCcbHandler
+
+container(DownloadCcbHandlerInterface, lambda: DownloadCcbHandler, InjectionType.FACTORY)
+```
+
+* The implementation is exactly `lambda: Name`. Witch Doctor reads the lambda bytecode and, in the source of the same module, the `from ... import Name` statement (absolute or relative, aliases allowed). Since it sits under `if TYPE_CHECKING:`, IDEs, refactorings and type checkers still follow the real path, but nothing is imported at registration.
+* On the first `resolve` or injection the statement is imported, the class is validated against the interface and cached. Every container the registration was loaded into shares that cache.
+* A wrong path raises an `ImportError` pointing to the statement, e.g. ``container.py:7: `from .handlr import DownloadCcbHandler` failed: No module named ...``. A name without a matching `from ... import` raises a `TypeError` at registration.
+* If `Name` is imported at runtime, `lambda: Name` is a regular (eager) registration. Any other lambda, such as `lambda: Name()`, is treated as a factory function, and a lambda cannot annotate its return type.
+* The module source must be available at runtime (`inspect.getsource`). Because errors move from registration to the first resolution, keep a test that resolves every registered interface.
 
 ## Container
 
@@ -169,10 +204,12 @@ assert result_a2 == 24
 The `resolve` method is used to retrieve an instance of a class registered in Witch Doctor.
 It validates the class signature and searches for the matching implementation based on the registered interfaces. Dependencies are automatically injected.
 
+Type checkers see the result as an instance of the interface (`resolve(IRepo)` is an `IRepo`), including `Protocol` and `ABC` interfaces. Resolving by name (`resolve("IRepo")`) returns `Any`.
+
 ```python
 class WitchDoctor:
     @classmethod
-    def resolve(cls, interface: T, container_name: str = CURRENT) -> Type[T]:
+    def resolve(cls, interface: Callable[..., T], container_name: str = CURRENT) -> T:
         """
         WitchDoctor.resolve will return an instance of the registered class_ref interface.
         Will raise a TypeError if interface is not registered\n
