@@ -3,6 +3,8 @@ Witch Doctor a simple dependencies injection
 """
 
 import ast
+import contextlib
+import contextvars
 import dis
 import functools
 import importlib
@@ -37,6 +39,16 @@ _KEYWORD_ONLY = sys.maxsize
 # Opcodes that carry no meaning when reading the body of a `lambda: Name`.
 _IGNORED_OPCODES = frozenset({"RESUME", "CACHE", "NOP", "EXTENDED_ARG"})
 
+_scope_var: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "witch_doctor_scope", default=None
+)
+_resolving_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "witch_doctor_resolving", default=False
+)
+_initializing_singleton_var: contextvars.ContextVar[Optional[object]] = (
+    contextvars.ContextVar("witch_doctor_initializing_singleton", default=None)
+)
+
 
 class InjectionType(IntEnum):
     """
@@ -45,9 +57,174 @@ class InjectionType(IntEnum):
 
     SINGLETON = 1
     FACTORY = 0
+    SCOPED = 2
 
 
 T = TypeVar("T")
+
+
+def _has_active_context() -> bool:
+    """Whether a scope is already open or dependency resolution is in progress."""
+    return _scope_var.get() is not None or _resolving_var.get()
+
+
+def _raise_async_in_sync(instance: Any) -> None:
+    raise RuntimeError(
+        f"Async resource '{type(instance).__name__}' requires an 'async def' "
+        "entrypoint decorated with '@WitchDoctor.injection' or "
+        "'async with WitchDoctor.scope():'."
+    )
+
+
+def _call_sync_teardown(teardown: Callable[[Any], Any], instance: Any) -> None:
+    result = teardown(instance)
+    if inspect.isawaitable(result):
+        if inspect.iscoroutine(result):
+            result.close()
+        _raise_async_in_sync(instance)
+
+
+async def _call_async_teardown(teardown: Callable[[Any], Any], instance: Any) -> None:
+    result = teardown(instance)
+    if inspect.isawaitable(result):
+        await result
+
+
+def _close_sync_store(
+    store: dict,
+    exc_type: Any = None,
+    exc_val: Any = None,
+    exc_tb: Any = None,
+) -> None:
+    stack = contextlib.ExitStack()
+    for instance, teardown in store.values():
+        if teardown is not None:
+            stack.callback(_call_sync_teardown, teardown, instance)
+        elif getattr(type(instance), "__exit__", None) is not None:
+            stack.push(instance)
+        elif getattr(type(instance), "__aexit__", None) is not None:
+            stack.callback(_raise_async_in_sync, instance)
+    stack.__exit__(exc_type, exc_val, exc_tb)
+
+
+async def _close_async_store(
+    store: dict,
+    exc_type: Any = None,
+    exc_val: Any = None,
+    exc_tb: Any = None,
+) -> None:
+    stack = contextlib.AsyncExitStack()
+    for instance, teardown in store.values():
+        if teardown is not None:
+            stack.push_async_callback(_call_async_teardown, teardown, instance)
+        elif getattr(type(instance), "__aexit__", None) is not None:
+            stack.push_async_exit(instance)
+        elif getattr(type(instance), "__exit__", None) is not None:
+            stack.push(instance)
+    await stack.__aexit__(exc_type, exc_val, exc_tb)
+
+
+class _ScopeContext:
+    """Context manager supporting both sync (`with`) and async (`async with`) scopes."""
+
+    def __init__(self) -> None:
+        self._store: dict = {}
+        self._token: Optional[contextvars.Token] = None
+
+    def __enter__(self) -> "_ScopeContext":
+        self._token = _scope_var.set(self._store)
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            if self._store:
+                _close_sync_store(self._store, exc_type, exc_val, exc_tb)
+        finally:
+            self._store.clear()
+            if self._token is not None:
+                _scope_var.reset(self._token)
+
+    async def __aenter__(self) -> "_ScopeContext":
+        self._token = _scope_var.set(self._store)
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            if self._store:
+                await _close_async_store(self._store, exc_type, exc_val, exc_tb)
+        finally:
+            self._store.clear()
+            if self._token is not None:
+                _scope_var.reset(self._token)
+
+
+def _build_wrapper(function: Any, populate: Callable[[tuple, dict], None]) -> Any:
+    """
+    Wraps `function` so the outermost non-constructor call opens and closes a
+    `_ScopeContext` matching its execution model (sync, async, or generator),
+    while nested calls reuse the active scope.
+    """
+    if function.__name__ in ("__init__", "__new__"):
+
+        @functools.wraps(function)
+        def constructor_medicine(*args, **kwargs):
+            populate(args, kwargs)
+            return function(*args, **kwargs)
+
+        return constructor_medicine
+
+    if inspect.iscoroutinefunction(function):
+
+        @functools.wraps(function)
+        async def async_medicine(*args, **kwargs):
+            if _has_active_context():
+                populate(args, kwargs)
+                return await function(*args, **kwargs)
+            async with _ScopeContext():
+                populate(args, kwargs)
+                return await function(*args, **kwargs)
+
+        return async_medicine
+
+    if inspect.isasyncgenfunction(function):
+
+        @functools.wraps(function)
+        async def async_gen_medicine(*args, **kwargs):
+            if _has_active_context():
+                populate(args, kwargs)
+                async for item in function(*args, **kwargs):
+                    yield item
+                return
+            async with _ScopeContext():
+                populate(args, kwargs)
+                async for item in function(*args, **kwargs):
+                    yield item
+
+        return async_gen_medicine
+
+    if inspect.isgeneratorfunction(function):
+
+        @functools.wraps(function)
+        def gen_medicine(*args, **kwargs):
+            if _has_active_context():
+                populate(args, kwargs)
+                return (yield from function(*args, **kwargs))
+            with _ScopeContext():
+                populate(args, kwargs)
+                return (yield from function(*args, **kwargs))
+
+        return gen_medicine
+
+    @functools.wraps(function)
+    def medicine(*args, **kwargs):
+        if _has_active_context():
+            populate(args, kwargs)
+            return function(*args, **kwargs)
+        with _ScopeContext():
+            populate(args, kwargs)
+            return function(*args, **kwargs)
+
+    return medicine
 
 
 def _is_protocol(interface: object) -> bool:
@@ -350,6 +527,18 @@ class WitchDoctor:
         """Reset all internal state for test isolation."""
         cls._injection_map = {CURRENT: {}, DEFAULT: {}}
         cls._singletons = {}
+        _scope_var.set(None)
+        _resolving_var.set(False)
+        _initializing_singleton_var.set(None)
+
+    @classmethod
+    def scope(cls) -> _ScopeContext:
+        """
+        Opens an isolated scope for `InjectionType.SCOPED` dependencies (`with` or
+        `async with`). Useful for direct `WitchDoctor.resolve()` calls in tests/scripts
+        or explicit per-item sub-scopes (such as SQS batch loops).
+        """
+        return _ScopeContext()
 
     @classmethod
     def container(cls, name: str = DEFAULT):
@@ -358,7 +547,7 @@ class WitchDoctor:
 
         If the container does not exist, it will be created automatically. The returned
         function can be used to register an interface, its implementation, injection type,
-        and optional constructor arguments.
+        optional constructor arguments, and an optional teardown callback.
 
         :param name: The name of the container scope. Defaults to the global DEFAULT container.
         :return: A function that registers an interface with its implementation and injection settings.
@@ -371,6 +560,7 @@ class WitchDoctor:
             class_ref: Union[Type[object], Callable[..., object]],
             injection_type: InjectionType,
             args: List[Any] = None,
+            teardown: Optional[Callable[[Any], Any]] = None,
         ):
             cls.register(
                 interface=interface,
@@ -378,6 +568,7 @@ class WitchDoctor:
                 injection_type=injection_type,
                 args=args,
                 container=name,
+                teardown=teardown,
             )
 
         return drugstore
@@ -406,15 +597,16 @@ class WitchDoctor:
         """
         Decorator that automatically injects dependencies based on the function's parameter annotations.
 
-        WitchDoctor will inspect the function signature, match parameter types with registered
-        dependencies in the current container, and inject the appropriate instances at runtime.
+        The outermost non-constructor call decorated with `@WitchDoctor.injection`
+        automatically opens an isolated scope for `InjectionType.SCOPED` dependencies
+        and closes any context managers (`__exit__` / `__aexit__`) or `teardown`
+        callbacks on exit. Nested calls share that active scope.
 
         Parameters already passed in the call (positionally or by name) will not be overwritten.
 
         :param function: The target function to decorate. Parameters must use type annotations.
         :return: The wrapped function with automatic dependency injection.
         """
-
         params_signature = []
         for index, (param_name, signature) in enumerate(
             _signature(function).parameters.items()
@@ -426,8 +618,7 @@ class WitchDoctor:
         cls._signatures[function] = tuple(params_signature)
         pending = True
 
-        @functools.wraps(function)
-        def medicine(*args, **kwargs):
+        def _populate_kwargs(args: tuple, kwargs: dict) -> None:
             nonlocal pending
             if pending:
                 # Evaluated on the first call, when forward references and
@@ -441,9 +632,8 @@ class WitchDoctor:
                 if class_metadata := cls.__lookup(CURRENT, param_type):
                     instance = cls.__resolve_instance(class_metadata, CURRENT)
                     kwargs.update({param: instance})
-            return function(*args, **kwargs)
 
-        return medicine
+        return _build_wrapper(function, _populate_kwargs)
 
     @overload
     @classmethod
@@ -557,12 +747,60 @@ class WitchDoctor:
     def __resolve_instance(cls, class_metadata: dict, container_name: str) -> Any:
         class_ref = cls.__load_implementation(class_metadata)
         args = class_metadata["args"]
-        if class_metadata["injection_type"]:
-            key = (container_name, class_ref)
-            if cls._singletons.get(key) is None:
-                cls._singletons[key] = class_ref(*args)
-            return cls._singletons[key]
-        return class_ref(*args)
+        injection_type = class_metadata["injection_type"]
+        resolving_token = _resolving_var.set(True)
+        try:
+            if injection_type == InjectionType.SINGLETON:
+                key = (container_name, class_ref)
+                if cls._singletons.get(key) is None:
+                    singleton_token = _initializing_singleton_var.set(class_ref)
+                    try:
+                        cls._singletons[key] = class_ref(*args)
+                    finally:
+                        _initializing_singleton_var.reset(singleton_token)
+                return cls._singletons[key]
+            if injection_type == InjectionType.SCOPED:
+                return cls.__resolve_scoped(
+                    class_ref=class_ref,
+                    args=args,
+                    container_name=container_name,
+                    teardown=class_metadata.get("teardown"),
+                )
+            return class_ref(*args)
+        finally:
+            _resolving_var.reset(resolving_token)
+
+    @classmethod
+    def __resolve_scoped(
+        cls,
+        class_ref: Any,
+        args: list,
+        container_name: str,
+        teardown: Optional[Callable[[Any], Any]] = None,
+    ) -> Any:
+        singleton_owner = _initializing_singleton_var.get()
+        if singleton_owner is not None:
+            owner_name = getattr(singleton_owner, "__qualname__", repr(singleton_owner))
+            target_name = getattr(class_ref, "__qualname__", repr(class_ref))
+            raise RuntimeError(
+                f"Captive dependency detected: SINGLETON '{owner_name}' cannot inject "
+                f"SCOPED '{target_name}' during initialization. "
+                f"Register '{owner_name}' as SCOPED or FACTORY."
+            )
+
+        scope_store = _scope_var.get()
+        if scope_store is None:
+            target_name = getattr(class_ref, "__qualname__", repr(class_ref))
+            raise RuntimeError(
+                f"Cannot resolve SCOPED dependency '{target_name}' without an active scope. "
+                "Decorate your entrypoint with @WitchDoctor.injection "
+                "or wrap the call with 'with WitchDoctor.scope():'."
+            )
+
+        key = (container_name, class_ref)
+        if key not in scope_store:
+            scope_store[key] = (class_ref(*args), teardown)
+        return scope_store[key][0]
 
     @classmethod
     def register(  # pylint: disable=R0913
@@ -572,6 +810,7 @@ class WitchDoctor:
         injection_type: InjectionType,
         args: List[Any] = None,
         container: str = DEFAULT,
+        teardown: Optional[Callable[[Any], Any]] = None,
     ):
         """
         Registers a class implementation for a given interface in the specified container.
@@ -580,8 +819,8 @@ class WitchDoctor:
         `typing.Protocol`, and that the implementation class (`class_ref`) implements it:
         by inheritance for ABCs, and either by inheritance or structurally (all protocol
         methods present) for Protocols. The protocol does not need `@runtime_checkable`.
-        It also checks that the `injection_type` is valid (either Factory or Singleton).
-        If validation fails, a `TypeError` is raised.
+        It also checks that the `injection_type` is valid. If validation fails, a
+        `TypeError` is raised.
 
         `class_ref` can be:
 
@@ -595,9 +834,10 @@ class WitchDoctor:
 
         :param interface: An abstract base class (inherits from `ABC`) or a `typing.Protocol` class.
         :param class_ref: The implementation: a class, a factory function or `lambda: Name`.
-        :param injection_type: The injection behavior to use. Must be one of `InjectionType.FACTORY` or `InjectionType.SINGLETON`.
+        :param injection_type: One of `InjectionType.FACTORY`, `InjectionType.SINGLETON`, or `InjectionType.SCOPED`.
         :param args: Optional list of arguments to pass to the class constructor during instantiation.
         :param container: The name of the container scope where the implementation will be registered. Defaults to the global container.
+        :param teardown: Optional cleanup callable `(instance) -> None | Awaitable` executed when a `SCOPED` context exits. If omitted, `__aexit__` / `__exit__` is called automatically when present.
         :return: The WitchDoctor class itself, to allow chaining.
         """
         if not _is_interface(interface):
@@ -624,6 +864,7 @@ class WitchDoctor:
                     "interface": interface,
                     "args": args,
                     "injection_type": injection_type,
+                    "teardown": teardown,
                 }
             }
         )
@@ -632,11 +873,21 @@ class WitchDoctor:
     @classmethod
     def clear_container(cls, name: str):
         """
-        Clears all singleton instances for a specific container.
+        Clears all singleton and active sync scoped instances for a specific container.
         Useful for multi-tenant scenarios where you need to unload a tenant.
 
-        :param name: The name of the container to clear singletons for.
+        :param name: The name of the container to clear instances for.
         """
         keys_to_remove = [key for key in cls._singletons if key[0] == name]
         for key in keys_to_remove:
             del cls._singletons[key]
+
+        scope_store = _scope_var.get()
+        if scope_store is not None:
+            scoped_to_close = {k: v for k, v in scope_store.items() if k[0] == name}
+            try:
+                if scoped_to_close:
+                    _close_sync_store(scoped_to_close)
+            finally:
+                for key in scoped_to_close:
+                    del scope_store[key]

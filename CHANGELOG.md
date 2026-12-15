@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Factory functions as implementation: validated through the return annotation, called with `args`, may use `@WitchDoctor.injection`
 - Lazy registration with `lambda: Name`: the `from ... import Name` statement of the same module (usually under `TYPE_CHECKING`) is imported and validated on the first resolution, and import errors point to the statement
 - `WitchDoctor.preload()`: imports and validates every lazy registration of a container without instantiating anything (e.g. before an AWS Lambda SnapStart snapshot, or in a test that checks every registration)
+- `InjectionType.SCOPED`: one instance per scope, closed in reverse creation order when the scope ends (`teardown` callable, `__aexit__` or `__exit__`)
+- `WitchDoctor.scope()`: explicit scope for `with` and `async with`; a scope inside another one is an independent sub-scope
+- Implicit scope: the outermost call of a function decorated with `@WitchDoctor.injection` (sync, async, generator or async generator) opens one, and nested calls reuse it
+- `teardown` param in `register`/`container`
+- `RuntimeError` for a `SINGLETON` that depends on a `SCOPED` registration (captive dependency) and for a `SCOPED` resolution without an active scope
 
 ### Fixed
 
@@ -25,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Error message for invalid interface is now `Interface must inherit from ABC or be a Protocol`
+- `clear_container` also closes the container's sync scoped instances of the active scope
 - `resolve` is typed as `resolve(interface: Callable[..., T]) -> T`: type checkers see an instance of the interface (it was `Type[T]`), and `Protocol`/`ABC` interfaces do not trigger mypy's `type-abstract` error
 
 ## [1.3.0] - 2026-02-26
